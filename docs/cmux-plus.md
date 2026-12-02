@@ -56,8 +56,8 @@ Each release on the [releases page](https://github.com/tommyz4/cmux/releases) is
 
 All fork-only behavior checks one switch, `CmuxPlusBuild.isActive`
 (`Packages/macOS/CmuxFoundation/Sources/CmuxFoundation/CmuxPlus/CmuxPlusBuild.swift`). It is true for the
-`com.cmuxterm.app.debug.plus` bundle id or when `CMUX_PLUS_BUILD=1` is set (tagged dogfood builds, and the
-CLI inside cmux Plus terminals). Keeping every fork patch behind that one check keeps upstream merges small.
+`com.cmuxterm.app.debug.plus` bundle id, when `CMUX_BUNDLE_ID` names that id (the CLI inside cmux Plus
+terminals), or when `CMUX_PLUS_BUILD=1` is set (tagged dogfood builds; the tap's build script also sets it). Keeping every fork patch behind that one check keeps upstream merges small.
 
 To release:
 

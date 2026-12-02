@@ -16,6 +16,9 @@ final class CmuxPlusUpdateCoordinator {
     /// The newest release that is newer than the running app, if one was found.
     private(set) var availableRelease: CmuxPlusRelease?
     private(set) var isChecking = false
+    /// Set when the user asks while a check is already running, so that
+    /// check's result is shown instead of being dropped.
+    @ObservationIgnored private var reportsInFlightCheckToUser = false
 
     @ObservationIgnored private var periodicTask: Task<Void, Never>?
     private static let checkInterval: Duration = .seconds(6 * 60 * 60)
@@ -48,21 +51,27 @@ final class CmuxPlusUpdateCoordinator {
     }
 
     private func check(userInitiated: Bool) async {
-        guard !isChecking else { return }
+        guard !isChecking else {
+            // A background check is running; report its result to the user.
+            if userInitiated { reportsInFlightCheckToUser = true }
+            return
+        }
         isChecking = true
+        reportsInFlightCheckToUser = userInitiated
         defer { isChecking = false }
         do {
             let latest = try await CmuxPlusReleaseFeed.fetchLatestRelease()
             let installed = CmuxPlusBuild.installedVersion
+            let reportToUser = reportsInFlightCheckToUser
             if let latest, CmuxPlusReleaseFeed.isUpdate(latest, over: installed) {
                 availableRelease = latest
-                if userInitiated { presentUpdateAlert(for: latest) }
+                if reportToUser { presentUpdateAlert(for: latest) }
             } else {
                 availableRelease = nil
-                if userInitiated { presentUpToDateAlert(installed: installed) }
+                if reportToUser { presentUpToDateAlert(installed: installed) }
             }
         } catch {
-            if userInitiated { presentCheckFailedAlert(error) }
+            if reportsInFlightCheckToUser { presentCheckFailedAlert(error) }
         }
     }
 

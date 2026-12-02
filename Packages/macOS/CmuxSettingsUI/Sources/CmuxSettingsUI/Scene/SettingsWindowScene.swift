@@ -52,7 +52,7 @@ public struct SettingsWindowRoot: View {
         let cloudAvailable = !ManagedDevicePolicy().isEnforced(.disableCloud)
             && runtime.hostActions.isCloudMachinesAvailable
         _mountModel = State(initialValue: mountModel ?? SettingsSectionMountModel(
-            initial: initialSection ?? restoredSection,
+            initial: SettingsSidebarEntryVisibility.plusVisibleSection(initialSection ?? restoredSection),
             order: Self.mountOrder(cloudAvailable: cloudAvailable)
         ))
     }
@@ -133,11 +133,11 @@ public struct SettingsWindowRoot: View {
     /// defaulting to ``SettingsSectionID/account`` when the stored value
     /// is unrecognized (e.g., after dropping a case).
     var selectedSection: SettingsSectionID {
-        SettingsSectionID(rawValue: selectedSectionRaw) ?? .account
+        SettingsSidebarEntryVisibility.plusVisibleSection(SettingsSectionID(rawValue: selectedSectionRaw) ?? .account)
     }
     /// The section whose pane the detail shows.
     var activeSection: SettingsSectionID {
-        pendingInitialSection ?? selectedSection
+        pendingInitialSection.map(SettingsSidebarEntryVisibility.plusVisibleSection) ?? selectedSection
     }
     /// Whether the sidebar is showing search hits for a non-empty query.
     /// When false the sidebar should track section selection only; when

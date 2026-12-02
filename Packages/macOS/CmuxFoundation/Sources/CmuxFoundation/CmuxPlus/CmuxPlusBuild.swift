@@ -39,6 +39,8 @@ public enum CmuxPlusBuild {
 
     static func detect(bundleIdentifier: String?, environment: [String: String]) -> Bool {
         if environment[environmentKey] == "1" { return true }
+        // The CLI has no bundle id of its own; cmux exports the app's to terminals.
+        if environment["CMUX_BUNDLE_ID"] == Self.bundleIdentifier { return true }
         return bundleIdentifier == Self.bundleIdentifier
     }
 }
@@ -50,6 +52,9 @@ public struct CmuxPlusVersion: Comparable, Hashable, Sendable, CustomStringConve
     public let plusRevision: Int
 
     public init(base: [Int], plusRevision: Int) {
+        // Drop trailing zero components so 0.65 and 0.65.0 are equal.
+        var base = base
+        while base.count > 1, base.last == 0 { base.removeLast() }
         self.base = base
         self.plusRevision = plusRevision
     }
@@ -68,7 +73,8 @@ public struct CmuxPlusVersion: Comparable, Hashable, Sendable, CustomStringConve
     }
 
     public var description: String {
-        base.map(String.init).joined(separator: ".") + "-plus.\(plusRevision)"
+        let padded = base + Array(repeating: 0, count: max(0, 3 - base.count))
+        return padded.map(String.init).joined(separator: ".") + "-plus.\(plusRevision)"
     }
 
     public static func < (lhs: CmuxPlusVersion, rhs: CmuxPlusVersion) -> Bool {
@@ -99,13 +105,14 @@ public enum CmuxPlusReleaseFeed {
         let tag_name: String
         let html_url: String?
         let draft: Bool?
+        let prerelease: Bool?
     }
 
     /// The newest non-draft `plus-v*` release in a GitHub releases API response.
     public static func latestRelease(fromReleasesJSON data: Data) -> CmuxPlusRelease? {
         guard let releases = try? JSONDecoder().decode([GitHubRelease].self, from: data) else { return nil }
         return releases
-            .filter { $0.draft != true }
+            .filter { $0.draft != true && $0.prerelease != true }
             .compactMap { release -> CmuxPlusRelease? in
                 guard let version = CmuxPlusVersion(releaseTag: release.tag_name) else { return nil }
                 let page = release.html_url.flatMap(URL.init(string:)) ?? CmuxPlusBuild.releasesURL

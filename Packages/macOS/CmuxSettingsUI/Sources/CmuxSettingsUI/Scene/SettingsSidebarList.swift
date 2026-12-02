@@ -119,6 +119,12 @@ enum SettingsSidebarEntryVisibility {
     /// billing, Cloud Machines, signed-in Devices).
     static let plusHiddenSections: Set<SettingsSectionID> = [.account, .cloudMachines, .computers]
 
+    /// `section`, or App when cmux Plus hides it (a stale saved selection,
+    /// the Account default, or a deep link to a hidden section).
+    static func plusVisibleSection(_ section: SettingsSectionID) -> SettingsSectionID {
+        CmuxPlusBuild.isActive && plusHiddenSections.contains(section) ? .app : section
+    }
+
     static func isVisible(
         _ entry: SettingsSearchIndex.Entry,
         isCloudSectionAvailable: Bool,

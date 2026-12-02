@@ -466,6 +466,10 @@ final class HostSettingsActions: SettingsHostActions {
     }
 
     func sendFeedback() {
+        if CmuxPlusBuild.isActive {
+            NSWorkspace.shared.open(CmuxPlusBuild.newIssueURL)
+            return
+        }
         guard let url = URL(string: "https://github.com/manaflow-ai/cmux/issues/new") else { return }
         NSWorkspace.shared.open(url)
     }
