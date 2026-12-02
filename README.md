@@ -1,6 +1,16 @@
 <h1 align="center">cmux</h1>
 <p align="center">A Ghostty-based macOS terminal with vertical tabs and notifications for AI coding agents</p>
 
+> [!NOTE]
+> **This is cmux Plus**, a personal fork of [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) with unreleased features
+> (Snippets in the sidebar, the terminal's right-click menu and Settings). It has no cmux Cloud sign-in or Pro plans.
+>
+> Install: `brew install --cask tommyz4/cmux-plus/cmux-plus` · Update: Check for Updates in the app, or
+> `brew upgrade --cask tommyz4/cmux-plus/cmux-plus` · [Releases](https://github.com/tommyz4/cmux/releases) ·
+> [Issues](https://github.com/tommyz4/cmux/issues) · [What's different](docs/cmux-plus.md)
+>
+> The rest of this README describes upstream cmux.
+
 <p align="center">
   <a href="https://github.com/manaflow-ai/cmux/releases/latest/download/cmux-macos.dmg">
     <img src="./docs/assets/macos-badge.png" alt="Download cmux for macOS" width="180" />
