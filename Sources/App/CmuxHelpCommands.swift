@@ -1,5 +1,6 @@
 import AppKit
 import CmuxFeedback
+import CmuxFoundation
 import SwiftUI
 
 extension cmuxApp {
@@ -11,8 +12,10 @@ extension cmuxApp {
 
             Divider()
 
-            Button(String(localized: "cloud.diagnostics.menu", defaultValue: "Cloud Diagnostics…")) {
-                AppDelegate.shared?.showCloudDiagnostics()
+            if !CmuxPlusBuild.isActive {
+                Button(String(localized: "cloud.diagnostics.menu", defaultValue: "Cloud Diagnostics…")) {
+                    AppDelegate.shared?.showCloudDiagnostics()
+                }
             }
 
             splitCommandButton(title: String(localized: "sidebar.help.sendFeedback", defaultValue: "Send Feedback"), shortcut: menuShortcut(for: .sendFeedback)) {
@@ -26,7 +29,9 @@ extension cmuxApp {
             Divider()
 
             helpResourceButton(.githubIssues)
-            helpResourceButton(.discord)
+            if !CmuxPlusBuild.isActive {
+                helpResourceButton(.discord)
+            }
             if let offer = ProUpgradePresenter.currentUpgradeOffer {
                 Button(ProUpgradePresenter.upgradeMenuTitle(for: offer)) {
                     ProUpgradePresenter.present(source: .helpMenu)

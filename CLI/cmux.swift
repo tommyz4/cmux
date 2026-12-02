@@ -46197,6 +46197,19 @@ export default {
         print()
         print(shortcuts)
         print()
+        if CmuxPlusBuild.isActive {
+            // cmux Plus: the fork's repo, releases and issues; no Discord or cmux.com feedback.
+            print("  \(bold)Docs\(reset)\(subdued)                https://cmux.com/docs\(reset)")
+            print("  \(bold)GitHub\(reset)\(subdued)              \(CmuxPlusBuild.repositoryURL.absoluteString)\(reset)")
+            print("  \(bold)Releases\(reset)\(subdued)            \(CmuxPlusBuild.releasesURL.absoluteString)\(reset)")
+            print("  \(bold)Issues\(reset)\(subdued)              \(CmuxPlusBuild.issuesURL.absoluteString)\(reset)")
+            print()
+            print("  \(subdued)Run \(reset)\(bold)cmux --help\(reset)\(subdued) for all commands.\(reset)")
+            print("  \(subdued)Run \(reset)\(bold)cmux shortcuts\(reset)\(subdued) to edit shortcuts.\(reset)")
+            print("  \(subdued)Run \(reset)\(bold)\(CmuxPlusBuild.upgradeCommand)\(reset)\(subdued) to update.\(reset)")
+            print()
+            return
+        }
         print("  \(bold)Docs\(reset)\(subdued)                https://cmux.com/docs\(reset)")
         print("  \(bold)Discord\(reset)\(subdued)             https://discord.gg/xsgFEVrWCZ\(reset)")
         print("  \(bold)GitHub\(reset)\(subdued)              https://github.com/manaflow-ai/cmux (please leave a star ⭐)\(reset)")

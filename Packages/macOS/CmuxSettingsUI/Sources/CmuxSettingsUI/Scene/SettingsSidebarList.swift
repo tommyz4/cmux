@@ -1,3 +1,4 @@
+import CmuxFoundation
 import SwiftUI
 
 /// The settings window's sidebar: grouped browse categories, or the flat
@@ -114,12 +115,23 @@ enum SettingsSidebarEntryVisibility {
     /// with the card while the host doesn't offer Chief.
     static let chiefEntryIDPrefix = "setting:\(SettingsSectionID.automation.rawValue):chief"
 
+    /// Sections cmux Plus hides: they need a cmux account (sign-in, Pro
+    /// billing, Cloud Machines, signed-in Devices).
+    static let plusHiddenSections: Set<SettingsSectionID> = [.account, .cloudMachines, .computers]
+
     static func isVisible(
         _ entry: SettingsSearchIndex.Entry,
         isCloudSectionAvailable: Bool,
         isChiefAvailable: Bool
     ) -> Bool {
         if !isChiefAvailable, entry.id.hasPrefix(chiefEntryIDPrefix) { return false }
+        if CmuxPlusBuild.isActive {
+            let section: SettingsSectionID? = switch entry.kind {
+            case .section: SettingsSectionID(rawValue: String(entry.id.dropFirst("section:".count)))
+            case .setting(let parent): parent
+            }
+            if let section, plusHiddenSections.contains(section) { return false }
+        }
         guard !isCloudSectionAvailable else { return true }
         switch entry.kind {
         case .section:

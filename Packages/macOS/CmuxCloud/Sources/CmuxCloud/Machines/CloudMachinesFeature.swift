@@ -1,3 +1,4 @@
+import CmuxFoundation
 import CmuxSettings
 import Foundation
 
@@ -9,13 +10,17 @@ import Foundation
 /// lint:allow namespace-type: moved unchanged from the app target, where it was an internal static namespace; reshaping it is a separate change from this package move.
 public enum CloudMachinesFeature: Sendable {
     public nonisolated static var disabledMessage: String {
+        if CmuxPlusBuild.isActive {
+            return String(localized: "cloud.feature.disabledInPlus", defaultValue: "cmux Cloud is not available in cmux Plus.")
+        }
         if ManagedDevicePolicy().isEnforced(.disableCloud) { return ManagedCloudPolicy.disabledMessage }
         return String(localized: "cloud.feature.disabled", defaultValue: "Cloud Machines are temporarily unavailable.")
     }
 
     /// Whether Cloud can be discovered on this Mac.
     public nonisolated static func isAvailable(policy: ManagedDevicePolicy) -> Bool {
-        !policy.isEnforced(.disableCloud)
+        // cmux Plus does not offer cmux Cloud.
+        !CmuxPlusBuild.isActive && !policy.isEnforced(.disableCloud)
     }
 
     /// Whether Cloud work is enabled after local first-use activation.

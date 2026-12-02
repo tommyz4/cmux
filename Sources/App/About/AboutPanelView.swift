@@ -7,7 +7,7 @@ struct AboutPanelView: View {
 
     @Environment(\.openURL) private var openURL
 
-    private let githubURL = URL(string: "https://github.com/manaflow-ai/cmux")
+    private let githubURL = CmuxPlusBuild.isActive ? CmuxPlusBuild.repositoryURL : URL(string: "https://github.com/manaflow-ai/cmux")
     private let docsURL = URL(string: "https://cmux.com/docs")
 
     private var version: String? { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String }
@@ -47,12 +47,15 @@ struct AboutPanelView: View {
                     if let version {
                         AboutPropertyRow(label: String(localized: "about.version", defaultValue: "Version"), text: version)
                     }
+                    if CmuxPlusBuild.isActive, let plusVersion = CmuxPlusBuild.installedVersion {
+                        AboutPropertyRow(label: String(localized: "about.plusVersion", defaultValue: "Plus Version"), text: plusVersion.description)
+                    }
                     if let build {
                         AboutPropertyRow(label: String(localized: "about.build", defaultValue: "Build"), text: build)
                     }
                     let commitText = commit ?? "—"
                     let commitURL = commit.flatMap { hash in
-                        URL(string: "https://github.com/manaflow-ai/cmux/commit/\(hash)")
+                        URL(string: "\(CmuxPlusBuild.isActive ? CmuxPlusBuild.repositoryURL.absoluteString : "https://github.com/manaflow-ai/cmux")/commit/\(hash)")
                     }
                     AboutPropertyRow(label: String(localized: "about.commit", defaultValue: "Commit"), text: commitText, url: commitURL)
                 }

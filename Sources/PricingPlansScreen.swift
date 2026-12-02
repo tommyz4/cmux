@@ -1,4 +1,5 @@
 import CmuxCloud
+import CmuxFoundation
 import CmuxProductAnalytics
 import AppKit
 import CMUXMobileCore
@@ -41,6 +42,8 @@ enum ProUpgradePresenter {
     /// already on the top tier or its plan is not yet known.
     @MainActor
     static var currentUpgradeOffer: CmuxPlanTier? {
+        // cmux Plus has no paid plans.
+        if CmuxPlusBuild.isActive { return nil }
         guard let flow = AppDelegate.shared?.auth?.accountFlow else { return .pro }
         return flow.upgradeOffer
     }
@@ -58,6 +61,7 @@ enum ProUpgradePresenter {
         analytics: ProductAnalytics = .app,
         open: @MainActor (ProUpgradeSource) -> Void = { presentAppPricingWeb(source: $0) }
     ) {
+        if CmuxPlusBuild.isActive { return }
         analytics.track(.upgradeOpened(source, destination: .pricingPage))
         open(source)
     }

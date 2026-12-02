@@ -8011,7 +8011,10 @@ struct ContentView: View {
                 when: { !$0.bool(CommandPaletteContextKeys.mobileRemoteControlManagedByPolicy) }
             )
         )
-        contributions.append(contentsOf: Self.commandPaletteAuthCommandContributions() + Self.commandPaletteProCommandContributions())
+        // cmux Plus has no cmux account sign-in or paid plans.
+        if !CmuxPlusBuild.isActive {
+            contributions.append(contentsOf: Self.commandPaletteAuthCommandContributions() + Self.commandPaletteProCommandContributions())
+        }
         contributions.append(
             CommandPaletteCommandContribution(
                 commandId: "palette.makeDefaultTerminal",
@@ -10358,6 +10361,11 @@ struct ContentView: View {
     }
 
     private func presentFeedbackComposer() {
+        // cmux Plus takes feedback as issues on the fork, not cmux.com.
+        if CmuxPlusBuild.isActive {
+            NSWorkspace.shared.open(CmuxPlusBuild.newIssueURL)
+            return
+        }
         DispatchQueue.main.async {
             isFeedbackComposerPresented = true
         }
@@ -15821,7 +15829,7 @@ struct SidebarFooterButtons: View {
         HStack(spacing: 4) {
             if shows(.account) || shows(.mobileConnect) || shows(.help) || shows(.cloud) {
                 HStack(spacing: 0) {
-                    if shows(.account), CmuxFeatureFlags.shared.isSidebarAccountButtonEnabled {
+                    if shows(.account), !CmuxPlusBuild.isActive, CmuxFeatureFlags.shared.isSidebarAccountButtonEnabled {
                         SidebarAccountMenuButton()
                     }
                     if shows(.mobileConnect), CmuxFeatureFlags.shared.isMobileConnectButtonEnabled {
@@ -15842,7 +15850,7 @@ struct SidebarFooterButtons: View {
                (showModifierHoldHints && modifierKeyMonitor.isModifierPressed) || isShortcutPopoverPresented {
                 ShortcutDiscoveryButton(isPopoverPresented: $isShortcutPopoverPresented)
             }
-            if shows(.upgrade),
+            if shows(.upgrade), !CmuxPlusBuild.isActive,
                SidebarFooterPresentationPolicy.isUpgradeVisible(
                    isProActive: accountFlow?.planTier?.includesPro == true,
                    isProStatusKnown: isProStatusKnownForUpgrade
@@ -15868,7 +15876,9 @@ struct SidebarFooterButtons: View {
                 .accessibilityIdentifier("SidebarExtensionMenuButton")
                 .background(TitlebarControlAnchorView { extensionBrowserAnchorView = $0 })
             }
-            if shows(.update), let updateActionsHost = AppDelegate.shared {
+            if shows(.update), CmuxPlusBuild.isActive {
+                CmuxPlusUpdatePill(accent: cmuxAccent.color)
+            } else if shows(.update), let updateActionsHost = AppDelegate.shared {
                 UpdatePill(model: updateViewModel, accent: cmuxAccent.color, actions: updateActionsHost).windowHintTarget(updateViewModel.text)
             }
         }
@@ -15897,10 +15907,11 @@ private enum SidebarHelpMenuAction {
 
 private struct SidebarHelpMenuButton: View {
     private let docsURL = URL(string: "https://cmux.com/docs")
-    private let changelogURL = URL(string: "https://cmux.com/docs/changelog")
-    private let githubURL = URL(string: "https://github.com/manaflow-ai/cmux")
-    private let githubIssuesURL = URL(string: "https://github.com/manaflow-ai/cmux/issues")
-    private let discordURL = URL(string: "https://discord.gg/xsgFEVrWCZ")
+    // cmux Plus points release notes, the repo and issues at the fork and has no Discord.
+    private let changelogURL = CmuxPlusBuild.isActive ? CmuxPlusBuild.releasesURL : URL(string: "https://cmux.com/docs/changelog")
+    private let githubURL = CmuxPlusBuild.isActive ? CmuxPlusBuild.repositoryURL : URL(string: "https://github.com/manaflow-ai/cmux")
+    private let githubIssuesURL = CmuxPlusBuild.isActive ? CmuxPlusBuild.issuesURL : URL(string: "https://github.com/manaflow-ai/cmux/issues")
+    private let discordURL = CmuxPlusBuild.isActive ? nil : URL(string: "https://discord.gg/xsgFEVrWCZ")
     private let helpTitle = String(localized: "sidebar.help.button", defaultValue: "Help")
     private let buttonSize = SidebarFooterButtonMetrics.buttonSize
 #if DEBUG

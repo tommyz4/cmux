@@ -1972,6 +1972,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             syncApplicationPresentationPreferences()
             updateController.actionDelegate = self
             updateController.startUpdaterIfNeeded()
+            CmuxPlusUpdateCoordinator.shared.startPeriodicChecks()
         }
         titlebarAccessoryController.start()
         windowDecorationsController.start()
@@ -5690,6 +5691,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// In release builds, once per Mac after the first main window is up. Tests
     /// never see it; debug builds can open it from Help when needed.
     private func presentCloudWelcomeIfNeeded(over window: NSWindow) {
+        // cmux Plus does not offer cmux Cloud sign-in.
+        if CmuxPlusBuild.isActive { return }
 #if DEBUG
         // Keep the first-run welcome available from Help while iterating on the
         // app, but do not interrupt every development launch with it.
@@ -11011,12 +11014,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     @objc func checkForUpdates(_ sender: Any?) {
         guard managedAutoUpdateAllowsCheck() else { return }
+        if CmuxPlusBuild.isActive {
+            CmuxPlusUpdateCoordinator.shared.checkForUpdatesFromMenu()
+            return
+        }
         updateController.model.setOverrideState(nil)
         updateController.checkForUpdates()
     }
 
     func checkForUpdatesInCustomUI() {
         guard managedAutoUpdateAllowsCheck() else { return }
+        if CmuxPlusBuild.isActive {
+            CmuxPlusUpdateCoordinator.shared.checkForUpdatesFromMenu()
+            return
+        }
         updateController.model.setOverrideState(nil)
         updateController.checkForUpdatesInCustomUI()
     }
@@ -11048,6 +11059,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 UserDefaults.standard.set(true, forKey: AccountCatalogSection().welcomeShown.userDefaultsKey)
             }
         })
+    }
+
+    /// cmux Plus: opens a workspace and types the Homebrew upgrade command.
+    func runCmuxPlusUpgradeCommand() {
+        guard let context = preferredMainWindowContextForWorkspaceCreation(event: nil, debugSource: "plusUpgrade") else {
+            return
+        }
+        if let window = context.window ?? windowForMainWindowId(context.windowId) {
+            setActiveMainWindow(window)
+            bringToFront(window)
+        }
+        guard let workspace = context.tabManager.addWorkspaceIfActive(select: true, autoWelcomeIfNeeded: false) else {
+            return
+        }
+        sendTextWhenReady(CmuxPlusBuild.upgradeCommand + "\n", to: workspace)
     }
 
     @objc func applyUpdateIfAvailable(_ sender: Any?) {

@@ -6673,6 +6673,13 @@ class TerminalController {
     }
 
     private nonisolated func v2FeedbackSubmit(params: [String: Any]) -> V2CallResult {
+        if CmuxPlusBuild.isActive {
+            return .err(
+                code: "unsupported",
+                message: "cmux Plus takes feedback as GitHub issues: \(CmuxPlusBuild.newIssueURL.absoluteString)",
+                data: ["url": CmuxPlusBuild.newIssueURL.absoluteString]
+            )
+        }
         guard let email = params["email"] as? String else {
             return .err(code: "invalid_params", message: "Missing email", data: ["field": "email"])
         }
