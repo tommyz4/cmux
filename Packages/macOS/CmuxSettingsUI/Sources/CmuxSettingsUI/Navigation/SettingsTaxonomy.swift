@@ -75,7 +75,7 @@ enum SettingsTaxonomyGroup: String, CaseIterable, Identifiable, Sendable {
         case .general:
             return [.account, .app, .themes, .sleepyMode]
         case .terminal:
-            return [.terminal, .textBox]
+            return [.terminal, .textBox, .snippets]
         case .workspace:
             return [.workspaceColors]
         case .sidebarAndDock:
