@@ -12,9 +12,13 @@ main's script and never checks out the pull request).
 
 from __future__ import annotations
 
+import os
+import re
 import sys
+import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import yaml
@@ -413,6 +417,9 @@ class RerunDecisionTests(unittest.TestCase):
         self.assertFalse(cf.rerun_decision(self.report([]), self.LATEST)[0])
 
 
+os.environ["PR_STATUS_SETTLE_SECONDS"] = "0"  # no wait between a status write and its re-check
+
+
 class FakeGitHub:
     repo = "manaflow-ai/cmux"
 
@@ -420,8 +427,11 @@ class FakeGitHub:
                  latest: dict | None = None, merged: bool = False, files: list[str] | None = None,
                  main_issue: dict | None = None, main_comments: list[dict] | None = None,
                  files_error: bool = False, closed: list[dict] | None = None,
-                 main_runs: list[dict] | None = None, main_runs_error: bool = False, seen: dict | None = None):
+                 main_runs: list[dict] | None = None, main_runs_error: bool = False, seen: dict | None = None,
+                 check_runs: list[dict] | None = None, statuses: list[dict] | None = None):
         self.head, self.state, self.merged = head, state, merged
+        # The head's check runs and commit statuses: green (none) unless a test says otherwise.
+        self.check_runs, self.statuses = check_runs or [], statuses or []
         self._comments = comments or []
         self.latest = latest or {"run_attempt": 1, "status": "completed"}
         self.files = files or []
@@ -460,6 +470,10 @@ class FakeGitHub:
             return {"workflow_runs": self.main_runs}
         if path == f"repos/{self.repo}/issues/{cf.SEEN_ISSUE}":
             return self.seen
+        if f"/commits/{self.head}/check-runs?" in path:
+            return {"check_runs": self.check_runs if path.endswith("page=1") else []}
+        if f"/commits/{self.head}/status?" in path:
+            return {"statuses": self.statuses}
         raise AssertionError(f"unexpected read {path}")
 
     def comments(self, number: int) -> list[dict]:
@@ -470,6 +484,16 @@ class FakeGitHub:
 
     def request(self, method: str, path: str, body: object = None) -> dict:
         self.calls.append((method, path))
+        # The PR's comments as GitHub would keep them, so a re-read after a write sees it.
+        if method == "POST" and path.endswith("/issues/7/comments"):
+            self._comments = [*self._comments, bot_comment(body["body"], 1000 + len(self.calls))]  # type: ignore[index]
+        elif method == "PATCH" and "/issues/comments/" in path:
+            cid = int(path.rsplit("/", 1)[1])
+            self._comments = [dict(c, body=body["body"]) if c["id"] == cid else c  # type: ignore[index]
+                              for c in self._comments]
+        elif method == "DELETE" and "/issues/comments/" in path:
+            cid = int(path.rsplit("/", 1)[1])
+            self._comments = [c for c in self._comments if c["id"] != cid]
         return {}
 
 
@@ -477,6 +501,11 @@ def main_run(conclusion: str, created: str = "2026-10-06T00:19:43Z") -> dict:
     return {"id": 37393414697, "event": "workflow_dispatch", "head_branch": "main",
             "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": conclusion,
             "created_at": created, "html_url": "https://github.com/manaflow-ai/cmux/actions/runs/37393414697"}
+
+
+def attribution(entry: str) -> str:
+    """The attribution line of the status comment a dry-run write would post."""
+    return cf.pr_status.own_text(entry.split("\n", 1)[1], "attribution")
 
 
 def bot_comment(body: str, comment_id: int = 99, login: str = cf.BOT) -> dict:
@@ -534,6 +563,36 @@ class ActTests(unittest.TestCase):
         gh = FakeGitHub(comments=[bot_comment(cf.MARKER + "\nred")])
         self.act(gh, green)
         self.assertEqual(gh.calls, [("PATCH", "repos/manaflow-ai/cmux/issues/comments/99")])
+
+    def test_green_ci_with_another_red_check_on_the_head_is_not_passes(self) -> None:
+        # #50275: a green ci.yml run on 800f012d13 was reported "CI passes" while the head's
+        # cmux-next/compile was red six times. Every check run and status on the head counts.
+        red = [{"name": "Attribute", "status": "in_progress", "conclusion": None},
+               {"name": "build", "status": "completed", "conclusion": "success"}]
+        gh = FakeGitHub(comments=[bot_comment(cf.MARKER + "\nred")], check_runs=red,
+                        statuses=[{"context": "cmux-next/compile", "state": "failure"},
+                                  {"context": "cmux-next/compile", "state": "success"}])
+        self.act(gh, self.report([], conclusion="success"))
+        body = gh._comments[0]["body"]
+        self.assertNotIn("CI passes", body)
+        self.assertIn("**Other checks red:**", body)
+        self.assertIn("`cmux-next/compile`", body)
+        self.assertIn("state=failed", body)
+
+    def test_green_ci_with_another_check_running_is_not_verified(self) -> None:
+        gh = FakeGitHub(comments=[bot_comment(cf.MARKER + "\nred")],
+                        check_runs=[{"name": "cmux-next / compile", "status": "in_progress", "conclusion": None}])
+        self.act(gh, self.report([], conclusion="success"))
+        body = gh._comments[0]["body"]
+        self.assertNotIn("CI passes", body)
+        self.assertIn("still running", body)
+
+    def test_green_ci_with_every_check_green_passes(self) -> None:
+        gh = FakeGitHub(comments=[bot_comment(cf.MARKER + "\nred")],
+                        check_runs=[{"name": "build", "status": "completed", "conclusion": "skipped"}],
+                        statuses=[{"context": "cmux-next/compile", "state": "success"}])
+        self.act(gh, self.report([], conclusion="success"))
+        self.assertIn("CI passes on", gh._comments[0]["body"])
 
     def test_a_superseded_cancelled_run_says_nothing(self) -> None:
         gh = FakeGitHub()
@@ -770,7 +829,7 @@ class StaleAndSkippedTests(unittest.TestCase):
         self.assertIn("**Pending:** CI is running on `b5691441b0` ([run](https://run/2)); the result below was "
                       "for `2957faacff`", entry)
         self.assertNotIn("**Passes:**", entry)
-        self.assertEqual(cf.verdict_of(entry).split(":")[0], "**Pending")
+        self.assertEqual(cf.verdict_of(attribution(entry)).split(":")[0], "**Pending")
         self.assertIn("Last result: Passes: CI passes on `2957faacff`.", entry)
         # Once pending on this head, a second start (a re-run) leaves it alone.
         gh = FakeGitHub(head=self.NEW, comments=[bot_comment(entry.split("\n", 1)[1])])
@@ -938,7 +997,7 @@ class MainStateTests(unittest.TestCase):
         writer = cf.Writer(gh, dry_run=True)
         cf.act(gh, writer, ActTests.RUN, red_report(PR_17258_CRASH_LOG))  # type: ignore[arg-type]
         (entry,) = [e for e in writer.log if "/issues/7/comments" in e.splitlines()[0]]
-        return entry.splitlines()[3]
+        return attribution(entry).splitlines()[2]
 
     def test_no_open_issue_and_a_green_latest_run_is_green(self) -> None:
         gh = FakeGitHub(files=PR_17258_FILES)
@@ -996,7 +1055,7 @@ class KnownElsewhereTests(unittest.TestCase):
         writer = cf.Writer(gh, dry_run=True)
         cf.act(gh, writer, run or self.SAME_REPO_RUN, red_report(PR_17258_CRASH_LOG))  # type: ignore[arg-type]
         (comment,) = [e for e in writer.log if "/issues/7/comments" in e.splitlines()[0]]
-        return comment.split("\n", 1)[1], [e for e in writer.log if f"/issues/{cf.SEEN_ISSUE}" in e.splitlines()[0]]
+        return attribution(comment), [e for e in writer.log if f"/issues/{cf.SEEN_ISSUE}" in e.splitlines()[0]]
 
     def test_17258_a_crash_other_prs_hit_is_likely_flaky_not_yours(self) -> None:
         record = {TEST_KEY: {"15409": days_ago(3)}, CRASH_KEY: {"16048": days_ago(1)}}
@@ -1113,19 +1172,20 @@ class WorkflowTests(unittest.TestCase):
     def test_follows_ci(self) -> None:
         on = self.workflow.get("on", self.workflow.get(True))
         self.assertEqual(on["workflow_run"]["workflows"], ["CI"])
-        # `requested` marks an older head's comment pending as soon as a new head's CI starts.
-        self.assertEqual(on["workflow_run"]["types"], ["completed", "requested"])
-        (only,) = self.workflow["jobs"].values()
-        self.assertIn("github.event.action == 'requested'", only["if"])
-        # A start must never replace a pending completed report (its machine re-run) in one group.
-        self.assertTrue(self.workflow["concurrency"]["group"].endswith(
-            "${{ github.event.action == 'requested' && '-requested' || '' }}"))
+        # One run per completion: `requested` doubled the runs and spent the
+        # GITHUB_TOKEN budget (2026-10-26). An older head's comment goes pending
+        # when the newer head's run completes.
+        self.assertEqual(on["workflow_run"]["types"], ["completed"])
+        only = self.workflow["jobs"]["attribute"]
+        self.assertNotIn("requested", only["if"])
+        self.assertIn("vars.CI_QUOTA_HOLD != '1'", only["if"])
+        self.assertNotIn("requested", self.workflow["concurrency"]["group"])
 
     def test_runs_mains_script_and_never_checks_out_the_pull_request(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("head_sha", text.split("steps:", 1)[1])
         self.assertNotIn("ref:", text)
-        (only,) = self.workflow["jobs"].values()
+        only = self.workflow["jobs"]["attribute"]
         self.assertEqual(only["permissions"]["actions"], "write")
         self.assertFalse(self.workflow["concurrency"]["cancel-in-progress"])
         self.assertNotIn("contents", {k for k, v in only["permissions"].items() if v == "write"})
@@ -1149,6 +1209,171 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, jobs, "a GATE_JOBS name no longer matches a CI job")
                 self.assertTrue(jobs[name].get("needs"), f"{name} reads no `needs`, so it is not a gate")
+
+
+def _census_log() -> str:
+    """The trimmed job-117692683085 bun log that tests/test_ci_web_test_failure_census.py pins."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("census_tests", ROOT / "tests/test_ci_web_test_failure_census.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    return module.LOG
+
+
+# The same bun output inside its `Run web test shard` step, which failed (job 117692683085's log).
+WEB_SHARD_LOG = (
+    f"2026-10-18T13:50:34.2863620Z ##[group]Run ./scripts/run-tests.sh --shard \"2/4\"\n"
+    f"2026-10-18T13:50:34.2863872Z {ESC}[36;1m./scripts/run-tests.sh --shard \"2/4\"{ESC}[0m\n"
+    "2026-10-18T13:50:34.2864000Z ##[endgroup]\n"
+    + _census_log()
+    + "2026-10-18T13:51:15.9010205Z ##[error]Process completed with exit code 1.\n"
+)
+WEB_SHARD = "web / Web tests (2/4)"
+DEADLINE_TEST = "VM route answer deadlines > the window is measured from the request's start, with a floor"
+DEADLINE_KEY = f"test:vm-route-deadlines.test.ts:{DEADLINE_TEST}"
+
+
+class AttributionGate(unittest.TestCase):
+    """The warm-pool gate skips the secret JIT `attribute` job only where act() provably writes nothing: a green run
+    into feat-cmux-next whose pull request has no attribution comment. Anything else, or anything unread, runs it."""
+
+    NEXT = {"number": 7, "base": {"ref": cf.NEXT_BASE, "repo": {"url": "https://api.github.com/repos/manaflow-ai/cmux"}}}
+
+    def run_event(self, conclusion: str = "success", base: str = cf.NEXT_BASE, pulls: list | None = None) -> dict:
+        pull = dict(self.NEXT, base=dict(self.NEXT["base"], ref=base))
+        return {"id": 42, "head_sha": "a" * 40, "conclusion": conclusion, "run_attempt": 1,
+                "pull_requests": [pull] if pulls is None else pulls}
+
+    def test_green_next_without_a_comment_is_the_one_skip(self) -> None:
+        need, why = cf.gate(FakeGitHub(comments=[bot_comment("unrelated status")]), self.run_event())
+        self.assertFalse(need, why)
+
+    def test_the_skip_matches_what_act_does_for_the_same_run(self) -> None:
+        gh = FakeGitHub()
+        run = self.run_event()
+        report = cf.green_next_report(gh, run)
+        self.assertIsNotNone(report)
+        result = cf.act(gh, cf.Writer(gh, True), run, report)
+        self.assertEqual(result["line"], "skipped: nothing reported on this pull request")
+        self.assertFalse(cf.gate(gh, run)[0])
+
+    def test_an_attribution_comment_runs_attribute(self) -> None:
+        for login in cf.pr_status.BOTS:
+            with self.subTest(login=login):
+                gh = FakeGitHub(comments=[bot_comment(f"x\n{cf.MARKER}\ny", login=login)])
+                self.assertTrue(cf.gate(gh, self.run_event())[0])
+
+    def test_someone_elses_marker_is_not_the_bots(self) -> None:
+        # act() reads only pr_status.BOTS' comments: a human quoting the marker changes nothing it writes.
+        gh = FakeGitHub(comments=[bot_comment(cf.MARKER, login="octocat")])
+        self.assertFalse(cf.gate(gh, self.run_event())[0])
+
+    def test_red_cancelled_main_base_and_no_pull_request_run_attribute(self) -> None:
+        cases = {"failure": self.run_event("failure"), "cancelled": self.run_event("cancelled"),
+                 "main base": self.run_event(base="main"), "no pull request": self.run_event(pulls=[])}
+        for name, run in cases.items():
+            with self.subTest(case=name):
+                self.assertTrue(cf.gate(FakeGitHub(), run)[0])
+
+    def test_unread_comments_or_no_token_run_attribute(self) -> None:
+        class Refused(FakeGitHub):
+            def comments(self, number: int) -> list[dict]:
+                raise RuntimeError("GET comments: HTTP 403 rate limit exceeded")
+        self.assertTrue(cf.gate(Refused(), self.run_event())[0])
+        self.assertTrue(cf.gate(None, self.run_event())[0])
+
+    def test_main_writes_need_and_never_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            env = {"GITHUB_OUTPUT": str(out), "GITHUB_EVENT_PATH": str(Path(tmp) / "missing.json"),
+                   "GH_TOKEN": "", "GITHUB_TOKEN": ""}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(cf.main(["gate"]), 0)
+            self.assertEqual(out.read_text(), "need=true\n")
+
+    def test_workflow_gates_attribute_on_the_warm_pool(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        gate, attribute = workflow["jobs"]["gate"], workflow["jobs"]["attribute"]
+        self.assertIn("'cmux-linux'", gate["runs-on"])
+        self.assertNotIn("secrets.", yaml.safe_dump(gate))
+        self.assertEqual({k for k, v in gate["permissions"].items() if v == "write"}, set())
+        self.assertIn("conclusion == 'success'", gate["if"])
+        self.assertIn("(vars.CI_ATTRIBUTION_LINUX_GATE || '1') != '0'", gate["if"])
+        self.assertEqual(attribute["needs"], "gate")
+        # A skipped or failed gate leaves need empty: only an explicit `false` skips attribute.
+        self.assertTrue(attribute["if"].startswith("${{ !cancelled() && "), attribute["if"])
+        self.assertIn("needs.gate.outputs.need != 'false'", attribute["if"])
+        self.assertIn("cmux-gcp-secret-jit-x64", attribute["runs-on"])
+        step = next(s for s in gate["steps"] if s.get("id") == "gate")
+        self.assertTrue(step["continue-on-error"])
+        self.assertEqual(step["run"], "python3 scripts/ci/classify_failures.py gate")
+
+
+class WebTestTests(unittest.TestCase):
+    """bun's `(fail)` lines from the web shards get an owner and enter the cross-PR record."""
+
+    def test_a_failed_web_shard_yields_its_tests_with_their_files(self) -> None:
+        (result,) = red_report(WEB_SHARD_LOG, WEB_SHARD)["jobs"]
+        self.assertEqual((result["verdict"], result["signature"]), (cf.CODE, "bun-test-failure"))
+        self.assertEqual([(f["kind"], f["file"], f["test"], f["message"]) for f in result["failures"]], [
+            ("test", "web/tests/vm-route-deadlines.test.ts", DEADLINE_TEST, "timed out after 5000ms"),
+            ("test", "web/tests/vm-workflows.test.ts", "VM workflows > pause records a wake", "failed"),
+        ])
+        self.assertEqual(cf.failure_key(result["failures"][0]), DEADLINE_KEY)
+
+    def test_bun_output_outside_a_failed_step_does_not_count(self) -> None:
+        self.assertEqual(cf.extract_failures(_census_log(), web_root="web/"), [])
+
+    def test_only_a_web_shard_puts_its_paths_under_web(self) -> None:
+        self.assertEqual(cf.web_root(WEB_SHARD), "web/")
+        self.assertEqual(cf.web_root("web / Web typecheck"), "")
+        self.assertEqual(cf.extract_failures(WEB_SHARD_LOG)[0]["file"], "tests/vm-route-deadlines.test.ts")
+
+    def test_a_web_test_whose_file_the_pr_changes_is_yours(self) -> None:
+        body = OwnershipTests().comment(red_report(WEB_SHARD_LOG, WEB_SHARD), ["web/tests/vm-workflows.test.ts"])
+        verdict = OwnershipTests.verdict(body)
+        self.assertTrue(verdict.startswith("**Yours to fix:** `vm-workflows.test.ts` (a file this PR changes). "
+                                           "Also failing here, not on main: `vm-route-deadlines.test.ts`."), verdict)
+        self.assertIn(f"- **new in this PR** `vm-route-deadlines.test.ts` `{DEADLINE_TEST}`: "
+                      "`timed out after 5000ms`", body)
+
+    def test_a_web_test_the_pr_may_not_own_points_at_the_import_graph_check(self) -> None:
+        # The bot cannot build the import graph (it never fetches PR code), so it names the command that does.
+        body = OwnershipTests().comment(red_report(WEB_SHARD_LOG, WEB_SHARD), ["web/services/vms/repository.ts"])
+        pr = re.search(r"--pr (\d+) ", body)
+        self.assertIsNotNone(pr, body)
+        self.assertIn(f"`python3 scripts/ci/web_test_verdict.py --pr {pr.group(1)} "
+                      "--file web/tests/vm-route-deadlines.test.ts`", body)
+        owned = OwnershipTests().comment(red_report(WEB_SHARD_LOG, WEB_SHARD), ["web/bun.lock"])
+        self.assertNotIn("web_test_verdict.py", owned)
+
+    def test_a_same_named_file_elsewhere_is_not_yours(self) -> None:
+        item = cf.failure("test", "web/tests/vm-workflows.test.ts", test="t")
+        self.assertEqual(cf.owner(item, ["webviews/tests/vm-workflows.test.ts"], [])[0], cf.NEW)
+
+    def test_a_pr_that_changes_the_web_test_runner_owns_every_web_test(self) -> None:
+        item = cf.failure("test", "web/tests/vm-workflows.test.ts", test="t")
+        self.assertEqual(cf.owner(item, ["web/bun.lock"], []),
+                         (cf.YOURS, "this PR changes the web test runner (web/bun.lock)"))
+        swift = cf.failure("test", "cmuxTests/FooTests.swift", 1, "t")
+        self.assertEqual(cf.owner(swift, ["web/bun.lock"], [])[0], cf.NEW)
+
+    def test_a_web_test_another_pr_hit_first_is_likely_flaky_and_is_recorded(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(cf, "now_utc", return_value=NOW):
+            gh = FakeGitHub(seen=KnownElsewhereTests.seen({DEADLINE_KEY: {"21651": days_ago(1)}}))
+            writer = cf.Writer(gh, dry_run=True)
+            cf.act(gh, writer, KnownElsewhereTests.SAME_REPO_RUN, red_report(WEB_SHARD_LOG, WEB_SHARD))  # type: ignore[arg-type]
+        (comment,) = [e for e in writer.log if "/issues/7/comments" in e.splitlines()[0]]
+        self.assertIn("Seen on other PRs too (likely flaky): `vm-route-deadlines.test.ts`", comment)
+        self.assertIn("**Probably yours:** `vm-workflows.test.ts`", comment)
+        (write,) = [e for e in writer.log if f"/issues/{cf.SEEN_ISSUE}" in e.splitlines()[0]]
+        recorded = cf.parse_seen(write.split("\n", 1)[1])
+        self.assertEqual(set(recorded[DEADLINE_KEY]), {"21651", "7"})
+        self.assertEqual(set(recorded["test:vm-workflows.test.ts:VM workflows > pause records a wake"]), {"7"})
+
 
 if __name__ == "__main__":
     unittest.main()

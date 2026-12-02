@@ -612,6 +612,7 @@ extension Workspace {
         let projectSnapshot: SessionProjectPanelSnapshot?; var workspaceTodoSnapshot: SessionWorkspaceTodoPanelSnapshot? = nil
         var coderouterGuideSnapshot: SessionCoderouterGuidePanelSnapshot? = nil
         var notificationsPanelSnapshot: SessionNotificationsPanelSnapshot? = nil
+        var chiefSnapshot: SessionChiefPanelSnapshot? = nil
         switch panel.panelType {
         case .terminal:
             guard let terminalPanel = panel as? TerminalPanel else { return nil }
@@ -703,7 +704,9 @@ extension Workspace {
                         lastActivityAt: $0.lastActivityAt.timeIntervalSince1970
                     )
                 } : nil,
-                resumeBinding: localTmuxStartCommand == nil ? resumeBinding : nil,
+                resumeBinding: localTmuxStartCommand == nil
+                    ? Self.resumeBinding(resumeBinding, namingClaudeConfigDirectoryOf: effectiveRestorableAgent)
+                    : nil,
                 textBoxDraft: terminalPanel.sessionTextBoxDraftSnapshot(),
                 isRemoteTerminal: activeRemoteTerminalSurfaceIds.contains(panelId),
                 remotePTYSessionID: remotePTYSessionIDForSnapshot(panelId: panelId),
@@ -830,6 +833,14 @@ extension Workspace {
             terminalSnapshot = nil; browserSnapshot = nil; markdownSnapshot = nil; filePreviewSnapshot = nil
             rightSidebarToolSnapshot = nil; agentSessionSnapshot = nil; projectSnapshot = nil
             notificationsPanelSnapshot = SessionNotificationsPanelSnapshot()
+        case .chief:
+            guard let chiefPanel = panel as? ChiefPanel else { return nil }
+            terminalSnapshot = nil; browserSnapshot = nil; markdownSnapshot = nil; filePreviewSnapshot = nil
+            rightSidebarToolSnapshot = nil; agentSessionSnapshot = nil; projectSnapshot = nil
+            chiefSnapshot = SessionChiefPanelSnapshot(
+                conversationID: chiefPanel.conversationID?.rawValue,
+                isHome: chiefPanel.isHome
+            )
         case .extensionBrowser:
             return nil
         case .cloudVMLoading:
@@ -871,7 +882,8 @@ extension Workspace {
             project: projectSnapshot,
             workspaceTodo: workspaceTodoSnapshot,
             coderouterGuide: coderouterGuideSnapshot,
-            notificationsPanel: notificationsPanelSnapshot
+            notificationsPanel: notificationsPanelSnapshot,
+            chief: chiefSnapshot
         )
     }
     private func closedPanelHistoryEntry(panelId: UUID, tabId: TabID, pane: PaneID) -> ClosedPanelHistoryEntry? {
@@ -977,6 +989,8 @@ extension Workspace {
     @discardableResult
     func restoreClosedPanel(_ entry: ClosedPanelHistoryEntry) -> UUID? {
         guard acceptsRestoredPanel(entry.snapshot, projection: entry.projection) else { return nil }
+        // A Chief tab closed while Chief was on stays closed while it's off.
+        guard entry.snapshot.type != .chief || ChiefSettings.isEnabled else { return nil }
         // Inert nested scaffolds must not enter the user-split terminal repair path.
         let wasProgrammaticSplit = isProgrammaticSplit
         isProgrammaticSplit = true
@@ -1200,6 +1214,38 @@ extension Workspace {
             }
         }
         return restorableAgent
+    }
+
+    /// A Claude hook binding whose launch capture lost `CLAUDE_CONFIG_DIR` takes
+    /// the one the index recovered for the same session, so restore reopens it
+    /// under that account instead of the app's default.
+    nonisolated static func resumeBinding(
+        _ resumeBinding: SurfaceResumeBindingSnapshot?,
+        namingClaudeConfigDirectoryOf restorableAgent: SessionRestorableAgentSnapshot?
+    ) -> SurfaceResumeBindingSnapshot? {
+        guard var resumeBinding,
+              resumeBinding.isAgentHookBinding,
+              let restorableAgent,
+              restorableAgent.kind == .claude,
+              Self.restorableAgentForSessionRestore(restorableAgent, resumeBinding: resumeBinding) != nil,
+              let configDirectory = normalizedResumeBindingValue(
+                  restorableAgent.launchCommand?.environment?["CLAUDE_CONFIG_DIR"]
+              ) else {
+            return resumeBinding
+        }
+        if normalizedResumeBindingValue(resumeBinding.environment?["CLAUDE_CONFIG_DIR"]) == nil {
+            var environment = resumeBinding.environment ?? [:]
+            environment["CLAUDE_CONFIG_DIR"] = configDirectory
+            resumeBinding.environment = environment
+        }
+        if var launchCommand = resumeBinding.launchCommand,
+           normalizedResumeBindingValue(launchCommand.environment?["CLAUDE_CONFIG_DIR"]) == nil {
+            var environment = launchCommand.environment ?? [:]
+            environment["CLAUDE_CONFIG_DIR"] = configDirectory
+            launchCommand.environment = environment
+            resumeBinding.launchCommand = launchCommand
+        }
+        return resumeBinding
     }
 
     nonisolated private static func normalizedResumeBindingValue(_ value: String?) -> String? {
@@ -2379,6 +2425,11 @@ extension Workspace {
                   let notificationsPanel = newNotificationsSurface(inPane: paneId, focus: false) else { return nil }
             applySessionPanelMetadata(snapshot, toPanelId: notificationsPanel.id)
             return notificationsPanel.id
+        case .chief:
+            guard let chiefSnapshot = snapshot.chief,
+                  let chiefPanel = restoreChiefSurface(inPane: paneId, snapshot: chiefSnapshot) else { return nil }
+            applySessionPanelMetadata(snapshot, toPanelId: chiefPanel.id)
+            return chiefPanel.id
         case .extensionBrowser:
             return nil
         case .cloudVMLoading:
@@ -4575,44 +4626,20 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
         tmuxLayoutSnapshot = bonsplitController.layoutSnapshot()
         scheduleExtensionSidebarProjectRootRefresh(for: currentDirectory)
 
-        // Forward shared agent-index refreshes so the bonsplit tab-bar re-evaluates
-        // Fork Conversation availability when a background refresh lands.
+        // The Fork Conversation menu reads availability from its provider when
+        // it opens, so a refresh must not publish this workspace: a full reload
+        // posts without userInfo at most every 5 s while agent hooks write the
+        // hook store, and each publish re-rendered every pane (issue 22703).
+        // SharedLiveAgentIndex is MainActor, so it posts on the main thread and
+        // the change is handled before post returns.
         sharedLiveAgentIndexObserver = NotificationCenter.default.addObserver(
             forName: .sharedLiveAgentIndexDidChange,
             object: SharedLiveAgentIndex.shared,
-            queue: nil
+            queue: .main
         ) { [weak self] notification in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isRetiredFromOwningTabManager else { return }
-                if let index = SharedLiveAgentIndex.shared.index {
-                    let completedPanelIds: [UUID]
-                    if let panelIdsByWorkspaceId = notification.userInfo?["panelIdsByWorkspaceId"] as? [UUID: Set<UUID>] {
-                        guard let changedPanelIds = panelIdsByWorkspaceId[self.id] else {
-                            return
-                        }
-                        completedPanelIds = changedPanelIds.filter { panelId in
-                            self.restoredAgentResumeStatesByPanelId[panelId] == .completedAgentExit
-                        }
-                    } else if let changedWorkspaceId = notification.userInfo?["workspaceId"] as? UUID,
-                              changedWorkspaceId != self.id {
-                        return
-                    } else if let changedPanelId = notification.userInfo?["panelId"] as? UUID {
-                        completedPanelIds = self.restoredAgentResumeStatesByPanelId[changedPanelId] == .completedAgentExit
-                            ? [changedPanelId]
-                            : []
-                    } else {
-                        completedPanelIds = self.restoredAgentResumeStatesByPanelId.compactMap { panelId, state in
-                            state == .completedAgentExit ? panelId : nil
-                        }
-                    }
-                    for panelId in completedPanelIds {
-                        guard let observation = index.entry(workspaceId: self.id, panelId: panelId) else {
-                            continue
-                        }
-                        self.reconcileCompletedRestoredAgent(panelId: panelId, observation: observation)
-                    }
-                }
-                self.objectWillChange.send()
+            let userInfo = notification.userInfo
+            MainActor.assumeIsolated {
+                self?.handleSharedLiveAgentIndexChange(userInfo: userInfo)
             }
         }
         featureFlagsObserver = NotificationCenter.default.addObserver(
@@ -4641,7 +4668,7 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
         }
     }
 
-    private var sharedLiveAgentIndexObserver: NSObjectProtocol?
+    private(set) var sharedLiveAgentIndexObserver: NSObjectProtocol?
 
     deinit {
         for registrations in pendingTerminalInputObserversByPanelId.values {
@@ -6692,10 +6719,19 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
     }
 
     func panelNeedsConfirmClose(panelId: UUID, fallbackNeedsConfirmClose: Bool) -> Bool {
-        Self.resolveCloseConfirmation(
+        guard Self.resolveCloseConfirmation(
             shellActivityState: panelShellActivityStates[panelId],
             fallbackNeedsConfirmClose: fallbackNeedsConfirmClose
-        )
+        ) else { return false }
+        // A coding agent stays the shell's foreground command between turns.
+        // One that finished its turn or is waiting on the user has no work to
+        // lose, so only a working (or unreported) agent keeps the prompt.
+        switch agentHibernationLifecycleState(panelId: panelId, fallback: nil) {
+        case .idle, .needsInput:
+            return false
+        case .running, .backgroundWorkPending, .unknown:
+            return true
+        }
     }
 
     func panelNeedsConfirmClose(panelId: UUID) -> Bool {
@@ -8111,12 +8147,6 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
             "cmux_freestyle_cli=\"${CMUX_BUNDLED_CLI_PATH:-}\"",
             "if [ -z \"$cmux_freestyle_cli\" ] || [ ! -x \"$cmux_freestyle_cli\" ]; then cmux_freestyle_cli=\"$(command -v cmux 2>/dev/null || true)\"; fi",
             "if [ -z \"$cmux_freestyle_cli\" ]; then printf '%s\\n' '[cmux] bundled CLI not found for Cloud VM SSH attach.' >&2; exit 127; fi",
-            "CMUX_SSH_RECONNECT_LIMIT=\"${CMUX_SSH_RECONNECT_LIMIT:-\(SSHReconnectBudget().maximumLimit)}\"",
-            "CMUX_SSH_RECONNECT_DELAY_SECONDS=\"${CMUX_SSH_RECONNECT_DELAY_SECONDS:-2}\"",
-            "CMUX_DEFAULT_FREESTYLE_ATTACH_RETRY_LIMIT=\"${CMUX_DEFAULT_FREESTYLE_ATTACH_RETRY_LIMIT:-$CMUX_SSH_RECONNECT_LIMIT}\"",
-            "CMUX_DEFAULT_FREESTYLE_ATTACH_RETRY_DELAY_SECONDS=\"${CMUX_DEFAULT_FREESTYLE_ATTACH_RETRY_DELAY_SECONDS:-$CMUX_SSH_RECONNECT_DELAY_SECONDS}\"",
-            "export CMUX_SSH_RECONNECT_LIMIT CMUX_SSH_RECONNECT_DELAY_SECONDS",
-            "export CMUX_DEFAULT_FREESTYLE_ATTACH_RETRY_LIMIT CMUX_DEFAULT_FREESTYLE_ATTACH_RETRY_DELAY_SECONDS",
             "cmux_freestyle_attach() {",
             "  if [ -n \"${CMUX_SOCKET_PATH:-}\" ]; then",
             "    if [ -n \"${CMUX_REMOTE_PTY_SESSION_ID:-}\" ]; then",
@@ -8132,21 +8162,7 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
             "    fi",
             "  fi",
             "}",
-            "cmux_freestyle_retry=0",
-            "while :; do",
-            "  if [ \"$cmux_freestyle_retry\" -gt 0 ]; then",
-            "    export CMUX_CLOUD_RECONNECT_ATTEMPT=\"$cmux_freestyle_retry\"",
-            "  else",
-            "    unset CMUX_CLOUD_RECONNECT_ATTEMPT",
-            "  fi",
-            "  cmux_freestyle_attach",
-            "  cmux_freestyle_status=$?",
-            "  case \"$cmux_freestyle_status\" in 254|255) ;; *) exit \"$cmux_freestyle_status\" ;; esac",
-            "  if [ \"$cmux_freestyle_retry\" -ge \"$CMUX_SSH_RECONNECT_LIMIT\" ]; then exit \"$cmux_freestyle_status\"; fi",
-            "  cmux_freestyle_retry=$((cmux_freestyle_retry + 1))",
-            "  sleep \"$CMUX_SSH_RECONNECT_DELAY_SECONDS\"",
-            "done",
-        ]
+        ] + SSHReconnectBudget().attachRetryLoopShellLines(attachCommand: "cmux_freestyle_attach")
         return "/bin/sh -c \(Self.shellQuote(lines.joined(separator: "\n")))"
     }
 
@@ -10026,7 +10042,7 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
     /// query (the subscription cache lags ~1s, which would let a just-started
     /// command slip through), falling back to the cached state when the link is
     /// down. The pane is removed by the resulting `%layout-change` (or
-    /// `%window-close` for the window's last pane), never locally.
+    /// `%unlinked-window-close` for the window's last pane), never locally.
     func requestRemoteTmuxPaneClose(windowMirror: RemoteTmuxWindowMirror, tmuxPaneId: Int) {
         guard CloseTabWarningStore(defaults: closeTabWarningDefaults).shouldConfirmCloseIncludingSafety(
             requiresConfirmation: true, source: .tabCloseButton
@@ -11352,6 +11368,13 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
     }
 
     func requestCloseTab(_ tabId: TabID, force: Bool) -> Bool {
+        // Chief Home is the workspace's canonical anchor. Its split tab is
+        // intentionally pinned (which hides Bonsplit's close affordance), but
+        // keep this guard for force/API paths that bypass the tab chrome.
+        if let panelId = panelIdFromSurfaceId(tabId),
+           (panels[panelId] as? ChiefPanel)?.isProtectedHome == true {
+            return false
+        }
         if force { forceCloseTabIds.insert(tabId) }
         let closed = bonsplitController.closeTab(tabId); if force && !closed { forceCloseTabIds.remove(tabId) }
         return closed
@@ -11591,6 +11614,9 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
     func moveSurface(panelId: UUID, toPane paneId: PaneID, atIndex index: Int? = nil, focus: Bool = true) -> Bool {
         guard let tabId = surfaceIdFromPanelId(panelId) else { return false }
         guard bonsplitController.allPaneIds.contains(paneId) else { return false }
+        if let home = panels[panelId] as? ChiefPanel, home.isHome {
+            return duplicateChiefSurface(home, inPane: paneId, atIndex: index, focus: focus)
+        }
         guard bonsplitController.moveTab(tabId, toPane: paneId, atIndex: index) else { return false }
 
         if focus {
@@ -11607,6 +11633,13 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
     func detachSurface(panelId: UUID) -> DetachedSurfaceTransfer? {
         guard let tabId = surfaceIdFromPanelId(panelId) else { return nil }
         guard let sourcePanel = panels[panelId] else { return nil }
+        if let home = sourcePanel as? ChiefPanel, home.isHome {
+            // Canonical Home cannot leave its owning workspace. Pane drags
+            // resolve it as a Chief conversation and create an ordinary copy
+            // at the destination instead of consuming this panel.
+            _ = home
+            return nil
+        }
         let surfaceMachine = machineOwningSurface(panelId)
         surfaceTransferringPanelIds.insert(panelId)
         defer { surfaceTransferringPanelIds.remove(panelId) }
@@ -12393,6 +12426,19 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
             for terminal in terminalPanels(projectedFromPanelID: panelID) {
                 terminal.hostedView.setVisibleInUI(false)
                 TerminalWindowPortalRegistry.hideHostedView(terminal.hostedView)
+            }
+        }
+    }
+
+    /// Forces terminal representables to reconcile their portal host after this
+    /// workspace is attached to a different window. SwiftUI can reuse the
+    /// representable identity across a cross-window move, so the destination
+    /// window may otherwise keep the old host's detached geometry and show a
+    /// blank surface until another update arrives.
+    func requestTerminalViewReattachAfterWindowMove() {
+        for panelID in panels.keys {
+            for terminal in terminalPanels(projectedFromPanelID: panelID) {
+                terminal.requestViewReattach()
             }
         }
     }
@@ -14515,6 +14561,12 @@ extension Workspace: BonsplitDelegate {
     }
 
     func splitTabBar(_ controller: BonsplitController, shouldCloseTab tab: Bonsplit.Tab, inPane pane: PaneID) -> Bool {
+        // Pinned protects normal Bonsplit UI; this delegate guard covers
+        // callers that ask the controller to close directly.
+        if let panelId = panelIdFromSurfaceId(tab.id),
+           (panels[panelId] as? ChiefPanel)?.isProtectedHome == true {
+            return false
+        }
         func recordPostCloseState() {
             let tabs = controller.tabs(inPane: pane)
             // Only a close that takes the zoomed pane with it ends the zoom. While
@@ -15142,6 +15194,12 @@ extension Workspace: BonsplitDelegate {
 
     func splitTabBar(_ controller: BonsplitController, shouldClosePane pane: PaneID) -> Bool {
         let tabs = controller.tabs(inPane: pane)
+        if tabs.contains(where: { tab in
+            guard let panelId = panelIdFromSurfaceId(tab.id) else { return false }
+            return (panels[panelId] as? ChiefPanel)?.isProtectedHome == true
+        }) {
+            return false
+        }
         var promptTitles: [String] = []
         var needsPrompt = false
         for tab in tabs {

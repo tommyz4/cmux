@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import postgres, { type Sql } from "postgres";
@@ -42,7 +44,6 @@ import {
   VmOperationUnsupportedError,
   VmProviderOperationError,
   VmSnapshotNotFoundError,
-  VmUsageLimitExceededError,
   isVmCreateDisabledError,
   vmWorkflowErrorCause,
 } from "../services/vms/errors";
@@ -1912,6 +1913,31 @@ describe("VM Effect workflows", () => {
     expect(result.stderr).toContain("may still be running");
   });
 
+  // The route accepts up to 15 minutes but the provider runs a command for at
+  // most 5 and drops its request 15 s after that (production 2026-11: a
+  // TimeoutError at ~315 s on 900 s execs answered a retryable 502).
+  test("exec reads a provider request timeout after the capped command timeout as that timeout", async () => {
+    const requestTimeout = new VmProviderOperationError({
+      provider: "freestyle",
+      operation: "exec",
+      cause: new DOMException("The operation timed out.", "TimeoutError"),
+    });
+    const { vm, layer } = execDeadlineFixture(
+      () => Effect.sleep("315 seconds").pipe(Effect.andThen(Effect.fail(requestTimeout))),
+      "94",
+    );
+    const { result, elapsedMs } = await execOnTestClock(layer, {
+      userId: vm.userId,
+      providerVmId: vm.providerVmId!,
+      command: "sleep 999",
+      timeoutMs: 900_000,
+      answerWithinMs: 903_000,
+    });
+    expect(elapsedMs).toBe(315_000);
+    expect(result.exitCode).toBe(124);
+    expect(result.stderr).toContain("did not finish within 300s");
+  });
+
   test("the exec answer budget is the timeout plus the margin, less the route's own time", () => {
     expect(execAnswerBudgetMs(60_000, 0)).toBe(60_000 + EXEC_ANSWER_MARGIN_MS);
     expect(execAnswerBudgetMs(60_000, 1_200)).toBe(60_000 + EXEC_ANSWER_MARGIN_MS - 1_200);
@@ -2982,7 +3008,7 @@ describe("VM Effect workflows", () => {
       }).pipe(Effect.provide(workflowLayer(repo, provider))),
     );
 
-    expect(result).toEqual(endpoint);
+    expect(result).toEqual({ ...endpoint, vmKind: "team" });
     expect(attachCalls).toBe(1);
     expect(statusCalls).toBe(1);
     expect(resumeCalls).toBe(1);
@@ -3083,7 +3109,7 @@ describe("VM Effect workflows", () => {
       }).pipe(Effect.provide(workflowLayer(repo, provider))),
     );
 
-    expect(result).toEqual(endpoint);
+    expect(result).toEqual({ ...endpoint, vmKind: "team" });
     expect(statusCalls).toBe(1);
     expect(resumeCalls).toBe(1);
     expect(attachCalls).toBe(1);
@@ -3362,7 +3388,7 @@ describe("VM Effect workflows", () => {
       }).pipe(Effect.provide(workflowLayer(repo, provider))),
     );
 
-    expect(result).toEqual(endpoint);
+    expect(result).toEqual({ ...endpoint, vmKind: "team" });
     expect(attachCalls).toBe(2);
     // The forced preflight probe and the failure recovery probe cover the
     // pause race without a third provider call after the running resume handle.
@@ -3546,6 +3572,7 @@ describe("VM Effect workflows", () => {
     let providerImageSize: { name: string; cpu: number; memoryMb: number; storageMb: number } | null = null;
     let usageEventAttempts = 0;
     const repo: VmRepositoryShape = {
+      countSavedUserVms: () => Effect.succeed(0),
       listUserVms: () => Effect.succeed([]),
       claimBillingGrant: () => Effect.succeed({ kind: "already_claimed" }),
       markBillingGrantApplied: () => Effect.void,
@@ -3636,7 +3663,38 @@ describe("VM Effect workflows", () => {
     expect(usageEventAttempts).toBe(2);
   });
 
-  dbTest("preflights Go runtime before replacing a destroyed idempotent row", async () => {
+  dbTest.each([
+    { name: "sm", cpu: 2, memoryMb: 4096, storageMb: 16384 },
+    { name: "md", cpu: 4, memoryMb: 8192, storageMb: 32768 },
+    { name: "lg", cpu: 8, memoryMb: 16384, storageMb: 65536 },
+  ])("Plus provisions the requested Pro size: $name", async (imageSize) => {
+    if (!sql) throw new Error("test database not initialized");
+    const userId = `plus-size-${imageSize.name}`;
+    let requestedSize: unknown;
+    const provider = {
+      ...unusedProviderGateway(),
+      create: (_provider: unknown, options: { imageSize?: unknown }) => Effect.sync(() => {
+        requestedSize = options.imageSize;
+        return testVmHandle({ providerVmId: `plus-provider-${imageSize.name}` });
+      }),
+    };
+    await Effect.runPromise(createVm({
+      userId, billingCustomerType: "user", billingTeamId: userId,
+      billingPlanId: "go", maxActiveVms: 1, provider: "freestyle",
+      image: "snapshot-plus", imageSize, memoryMb: imageSize.memoryMb,
+    }).pipe(Effect.provide(providerLayer(provider))));
+    expect(requestedSize).toEqual(imageSize);
+    const [row] = await sql<{ id: string; status: string }[]>`select id, status from cloud_vms where user_id = ${userId}`;
+    expect(row.status).toBe("running");
+    await sql`update cloud_vms set status = 'paused' where user_id = ${userId}`;
+    // Resuming an existing machine does not claim a second saved-machine slot.
+    const reserved = await Effect.runPromise(vmRepositoryLiveShape.reservePausedResume({
+      id: row.id, userId, billingTeamId: userId, providerVmId: `plus-provider-${imageSize.name}`, maxActiveVms: 1,
+    }));
+    expect(reserved?.status).toBe("running");
+  });
+
+  dbTest("replaces a destroyed Plus idempotent row without a billing-period or hour gate", async () => {
     if (!sql) throw new Error("test database not initialized");
     await sql`truncate cloud_vm_billing_grants, cloud_vm_usage_events, cloud_vm_leases, cloud_vms restart identity cascade`;
     await sql`
@@ -3656,7 +3714,7 @@ describe("VM Effect workflows", () => {
       ...unusedProviderGateway(),
       create: () => Effect.sync(() => {
         createCalls += 1;
-        return testVmHandle({ providerVmId: "provider-vm-should-not-start" });
+        return testVmHandle({ providerVmId: "provider-vm-starter-replacement" });
       }),
     };
 
@@ -3669,26 +3727,24 @@ describe("VM Effect workflows", () => {
         maxActiveVms: 1,
         provider: "freestyle",
         image: "snapshot-go",
-        // Default Go creates carry the fixed Go shape (the route sends the
-        // image selection's size). Without it the shape check rejects the
-        // request before the runtime allowance is read, and this test would
-        // not reach it.
+        // Match a supported Plus image sent by the create route so this
+        // exercises replacement admission without any subscription period.
         imageSize: { name: "sm", cpu: 2, memoryMb: 4096, storageMb: 16384 },
         idempotencyKey: "go-destroyed-retry",
       }).pipe(Effect.provide(providerLayer(provider))),
     ));
 
-    expect(result._tag).toBe("Left");
-    if (result._tag === "Left") expect(result.left).toBeInstanceOf(VmUsageLimitExceededError);
-    expect(createCalls).toBe(0);
+    expect(result._tag).toBe("Right");
+    if (result._tag === "Right") expect(result.right.providerVmId).toBe("provider-vm-starter-replacement");
+    expect(createCalls).toBe(1);
 
     const rows = await sql<{ status: string }[]>`
       select status
       from cloud_vms
       where billing_team_id = 'team-workflow-go-destroyed-retry'
     `;
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.status).toBe("destroyed");
+    // The replacement is retained alongside the destroyed machine's history.
+    expect(rows.map((row) => row.status).sort()).toEqual(["destroyed", "running"]);
   });
 
   test("create configures the first guest prompt with the stored display name", async () => {
@@ -4060,8 +4116,8 @@ describe("VM Effect workflows", () => {
       getStatus: (_provider, providerVmId) =>
         Effect.suspend(() => {
           statusCalls += 1;
-          const deleted = new Error(`VM_DELETED: Vm ${providerVmId} is marked as deleted but still exists in the database`);
-          deleted.name = "VmDeletedError";
+          // Freestyle's explicit answer; a bare or message-only 404 is an outage.
+          const deleted = Object.assign(new Error(`VM ${providerVmId} not found`), { status: 404, code: "NOT_FOUND" });
           return Effect.fail(new VmProviderOperationError({
             provider: "freestyle",
             operation: "getStatus",
@@ -4205,8 +4261,8 @@ describe("VM Effect workflows", () => {
           : Effect.fail(new Error("stop after recovery reservation check") as never);
       },
     } as unknown as VmRepositoryShape;
-    const deleted = new Error("VM_DELETED: provider VM is gone");
-    deleted.name = "VmDeletedError";
+    // Freestyle's explicit answer; a message alone is not proof the machine is gone.
+    const deleted = Object.assign(new Error("VM_DELETED: provider VM is gone"), { status: 404, code: "VM_DELETED" });
     const provider: VmProviderGatewayShape = {
       ...unusedProviderGateway(),
       getStatus: () => {
@@ -5694,12 +5750,12 @@ describe("VM Effect workflows", () => {
     expect(createCalls).toBe(0);
   });
 
-  dbTest("does not count paused VMs against the active billing team limit", async () => {
+  dbTest("counts paused machines against Pro’s five-machine limit and frees a slot only on delete", async () => {
     if (!sql) throw new Error("test database not initialized");
     await sql`truncate cloud_vm_billing_grants, cloud_vm_usage_events, cloud_vm_leases, cloud_vms restart identity cascade`;
     await sql`
       insert into cloud_vms (user_id, billing_team_id, billing_plan_id, provider, provider_vm_id, image_id, status)
-      values ('user-workflow-paused-slot-old', 'team-workflow-paused-slot', 'free', 'freestyle', 'provider-vm-paused-old', 'snapshot-test', 'paused')
+      select 'user-workflow-paused-slot-old', 'team-workflow-paused-slot', 'pro', 'freestyle', 'provider-vm-paused-' || n, 'snapshot-test', 'paused' from generate_series(1,5) n
     `;
 
     let createCalls = 0;
@@ -5728,19 +5784,23 @@ describe("VM Effect workflows", () => {
         }),
     };
 
-    const created = await Effect.runPromise(
+    const attempt = () => Effect.runPromise(
       createVm({
         userId: "user-workflow-paused-slot-new",
         billingCustomerType: "team",
         billingTeamId: "team-workflow-paused-slot",
-        billingPlanId: "free",
-        maxActiveVms: 1,
+        billingPlanId: "pro",
+        maxActiveVms: 5,
         provider: "freestyle",
         image: "snapshot-test",
         idempotencyKey: "paused-slot-new",
       }).pipe(Effect.provide(providerLayer(provider))),
     );
 
+    await expect(attempt()).rejects.toThrow();
+    expect(createCalls).toBe(0);
+    await sql`update cloud_vms set status = 'destroyed' where provider_vm_id = 'provider-vm-paused-1'`;
+    const created = await attempt();
     expect(created.providerVmId).toBe("provider-vm-paused-new");
     expect(createCalls).toBe(1);
     expect(statusCalls).toBe(0);
@@ -6066,7 +6126,7 @@ describe("VM Effect workflows", () => {
     expect(createCalls).toBe(1);
   });
 
-  dbTest("refreshes Freestyle running rows before active limit enforcement", async () => {
+  dbTest("refreshes Freestyle running rows before saved limit refusal", async () => {
     if (!sql) throw new Error("test database not initialized");
     await sql`truncate cloud_vm_billing_grants, cloud_vm_usage_events, cloud_vm_leases, cloud_vms restart identity cascade`;
     await sql`
@@ -6100,7 +6160,7 @@ describe("VM Effect workflows", () => {
         }),
     };
 
-    const created = await Effect.runPromise(
+    const error = await Effect.runPromise(
       createVm({
         userId: "user-workflow-provider-paused-new",
         billingCustomerType: "team",
@@ -6110,12 +6170,12 @@ describe("VM Effect workflows", () => {
         provider: "freestyle",
         image: "snapshot-test",
         idempotencyKey: "provider-paused-new",
-      }).pipe(Effect.provide(providerLayer(provider))),
+      }).pipe(Effect.flip, Effect.provide(providerLayer(provider))),
     );
 
-    expect(created.providerVmId).toBe("provider-vm-provider-paused-new");
+    expect(error).toBeInstanceOf(VmLimitExceededError);
     expect(statusCalls).toBe(1);
-    expect(createCalls).toBe(1);
+    expect(createCalls).toBe(0);
 
     const [oldVm] = await sql<{ status: string }[]>`
       select status from cloud_vms
@@ -6154,10 +6214,10 @@ describe("VM Effect workflows", () => {
       getStatus: () =>
         Effect.suspend(() => {
           statusCalls += 1;
-          const deleted = new Error(
+          // Freestyle's explicit answer; a message alone is not proof the machine is gone.
+          const deleted = Object.assign(new Error(
             "VM_DELETED: Vm provider-vm-provider-deleted-old is marked as deleted but still exists in the database",
-          );
-          deleted.name = "VmDeletedError";
+          ), { status: 404, code: "VM_DELETED" });
           return Effect.fail(new VmProviderOperationError({
             provider: "freestyle",
             operation: "getStatus",
@@ -6203,7 +6263,7 @@ describe("VM Effect workflows", () => {
     expect(destroyedUsageCount).toBe("1");
   });
 
-  dbTest("refreshes Freestyle running rows concurrently before active limit enforcement", async () => {
+  dbTest("refreshes Freestyle running rows concurrently before saved limit refusal", async () => {
     if (!sql) throw new Error("test database not initialized");
     await sql`truncate cloud_vm_billing_grants, cloud_vm_usage_events, cloud_vm_leases, cloud_vms restart identity cascade`;
     await sql`
@@ -6245,7 +6305,7 @@ describe("VM Effect workflows", () => {
         }),
     };
 
-    const created = await Effect.runPromise(
+    const error = await Effect.runPromise(
       createVm({
         userId: "user-workflow-provider-concurrent-new",
         billingCustomerType: "team",
@@ -6255,13 +6315,13 @@ describe("VM Effect workflows", () => {
         provider: "freestyle",
         image: "snapshot-test",
         idempotencyKey: "provider-concurrent-new",
-      }).pipe(Effect.provide(providerLayer(provider))),
+      }).pipe(Effect.flip, Effect.provide(providerLayer(provider))),
     );
 
-    expect(created.providerVmId).toBe("provider-vm-provider-concurrent-new");
+    expect(error).toBeInstanceOf(VmLimitExceededError);
     expect(statusCalls).toBe(2);
     expect(maxInFlight).toBe(2);
-    expect(createCalls).toBe(1);
+    expect(createCalls).toBe(0);
 
     const [{ oldRunningCount }] = await sql<{ oldRunningCount: string }[]>`
       select count(*)::text as "oldRunningCount" from cloud_vms
@@ -6694,8 +6754,8 @@ describe("VM Effect workflows", () => {
       ...unusedProviderGateway(),
       getStatus: (_provider, vmId) =>
         Effect.suspend(() => {
-          const gone = new Error(`sandbox ${vmId} -> 404 not found`);
-          (gone as Error & { status?: number }).status = 404;
+          // Freestyle's explicit answer; a bare 404 is an outage, not a missing machine.
+          const gone = Object.assign(new Error(`sandbox ${vmId} -> 404 not found`), { status: 404, code: "NOT_FOUND" });
           return Effect.fail(new VmProviderOperationError({
             provider: "freestyle",
             operation: "getStatus",
@@ -8136,6 +8196,7 @@ function testWorkflowRepo(input: {
   }>;
 }): VmRepositoryShape {
   return {
+    countSavedUserVms: () => Effect.succeed(0),
     listUserVms: () => Effect.succeed([]),
     setDisplayName: () => Effect.succeed(true),
     claimBillingGrant: () => Effect.succeed({ kind: "already_claimed" }),
@@ -8755,6 +8816,55 @@ describe("status read that observes a gone machine", () => {
     });
   });
 
+  // https://github.com/manaflow-ai/cmux/issues/21820: a status read that a
+  // gateway or endpoint answered with a bare 404 retired a live machine, and
+  // the next Base open handed the user a blank replacement.
+  test.each([
+    { name: "a bare gateway 404", cause: { status: 404, code: "UNKNOWN_ERROR", message: "<html>404 Not Found</html>" } },
+    { name: "a message that only says not found", cause: new Error("VM not found in upstream cache") },
+  ])("a status read that fails with $name keeps the machine", async ({ cause }) => {
+    const userId = "user-status-read-ambiguous-404";
+    const vm = goneMachine(userId, "00000000-0000-4000-8000-000000000156");
+    const usageEvents: RecordedUsageEvent[] = [];
+    const observedStatuses: ObservedStatusUpdate[] = [];
+    const repo = testWorkflowRepo({ vm, usageEvents, observedStatuses });
+    const provider: VmProviderGatewayShape = {
+      ...providerGone,
+      getStatus: () => Effect.fail(new VmProviderOperationError({ provider: "freestyle", operation: "getStatus", cause })),
+    };
+
+    const result = await Effect.runPromise(Effect.either(
+      getVm({ userId, providerVmId: "noble-wren" }).pipe(Effect.provide(workflowLayer(repo, provider))),
+    ));
+
+    expect(result._tag).toBe("Left");
+    if (result._tag === "Left") expect(result.left).not.toBeInstanceOf(VmNotFoundError);
+    expect(observedStatuses).toEqual([]);
+    expect(usageEvents).toEqual([]);
+  });
+
+  test("a status read the provider answers with an explicit NOT_FOUND still retires the row", async () => {
+    const userId = "user-status-read-confirmed-404";
+    const vm = goneMachine(userId, "00000000-0000-4000-8000-000000000157");
+    const observedStatuses: ObservedStatusUpdate[] = [];
+    const repo = testWorkflowRepo({ vm, observedStatuses });
+    const provider: VmProviderGatewayShape = {
+      ...providerGone,
+      getStatus: () => Effect.fail(new VmProviderOperationError({
+        provider: "freestyle",
+        operation: "getStatus",
+        cause: { status: 404, code: "NOT_FOUND", message: "VM not found" },
+      })),
+    };
+
+    const entry = await Effect.runPromise(
+      getVm({ userId, providerVmId: "noble-wren" }).pipe(Effect.provide(workflowLayer(repo, provider))),
+    );
+
+    expect(entry.status).toBe("destroyed");
+    expect(observedStatuses.map((update) => update.status)).toEqual(["destroyed"]);
+  });
+
   test("an access preflight that retires the row records vm.destroyed too", async () => {
     const userId = "user-access-preflight-gone";
     const vm = goneMachine(userId, "00000000-0000-4000-8000-000000000152");
@@ -9170,6 +9280,41 @@ describe("private SCP workflow", () => {
     expect(error?._tag).toBe("VmProviderOperationError");
     const cause = error && "cause" in error ? error.cause as { name?: string } : null;
     expect(cause?.name).toBe("ProviderGuestUnresponsiveError");
+  });
+
+  // Production (https://github.com/manaflow-ai/cmux/issues/44823): a paused
+  // machine's resume takes ~107 s at the median, longer than the 45 s answer.
+  // The route answered vm_guest_unresponsive at 45 s and stopped the resume
+  // 60 s later, so every retry started the resume over.
+  test("answers in progress while a slow resume runs, and lets the resume and setup finish", async () => {
+    const vm = testCloudVmRow({ providerVmId: "vm-scp-slow-resume", status: "paused", billingPlanId: "pro" });
+    let probes = 0;
+    let resumed = false;
+    let setups = 0;
+    const setupDone = Effect.runSync(Deferred.make<void>());
+    const endpoint = { host: "10.1.2.3", port: 22, username: "cmux", hostPublicKey: "guest-key", expiresAtUnix: 123 };
+    const layer = workflowLayer(testWorkflowRepo({ vm }), {
+      ...unusedProviderGateway(),
+      getStatus: () => Effect.succeed(probes++ === 0 ? "paused" as const : "running" as const),
+      resume: () => Effect.sleep(110_000).pipe(
+        Effect.map(() => { resumed = true; return testVmHandle({ providerVmId: "vm-scp-slow-resume" }); }),
+      ),
+      prepareSCP: () => Effect.sync(() => { setups++; return endpoint; }).pipe(Effect.tap(() => Deferred.succeed(setupDone, undefined))),
+    });
+    const { exit } = await settleOnTestClock(Effect.gen(function* () {
+      const error = yield* prepareScpEndpoint({ userId: vm.userId, providerVmId: "vm-scp-slow-resume", publicKey: "client-key", callerPlanId: "pro" }).pipe(Effect.flip);
+      const answeredAtMs = yield* Clock.currentTimeMillis;
+      // The resume and setup keep running after the answer, inside the route's 300 s maxDuration.
+      yield* Deferred.await(setupDone);
+      return { error, answeredAtMs };
+    }).pipe(Effect.provide(layer)), { giveUpAtMs: 300_000 });
+    expect(exit).not.toBeNull();
+    const { error, answeredAtMs } = await Effect.runPromise(exit!);
+    expect(answeredAtMs).toBeLessThan(60_000);
+    // Retryable "in progress" (503 vm_operation_in_progress), not a stuck guest.
+    expect(error).toMatchObject({ _tag: "VmOperationDeadlineError", mutating: true });
+    expect(resumed).toBe(true);
+    expect(setups).toBe(1);
   });
 
   test("the answer bound covers a slow status probe after a failed setup", async () => {
