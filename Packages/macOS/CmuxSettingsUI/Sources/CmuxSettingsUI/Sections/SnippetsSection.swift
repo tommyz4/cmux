@@ -6,8 +6,7 @@ import SwiftUI
 @MainActor
 public struct SnippetsSection: View {
     @State private var model: SnippetSettingsModel
-    @State private var showsEditor = false
-    @State private var editedSnippetID: String?
+    @State private var editorPresentation: SnippetEditorPresentation?
     @State private var pendingRemovalID: String?
 
     public init(hostActions: SettingsHostActions) {
@@ -31,8 +30,7 @@ public struct SnippetsSection: View {
                     )
                 ) {
                     Button(String(localized: "settings.snippets.add", defaultValue: "Add…")) {
-                        editedSnippetID = nil
-                        showsEditor = true
+                        editorPresentation = .add
                     }
                     .disabled(!model.isAvailable || model.isMutating)
                 }
@@ -61,9 +59,12 @@ public struct SnippetsSection: View {
             )
         }
         .task { await model.observe() }
-        .sheet(isPresented: $showsEditor) {
+        // `sheet(item:)` hands the content the snippet chosen at tap time.
+        // With `sheet(isPresented:)` plus a separate ID, the content closure
+        // could read the previous (nil) ID and open Edit as an empty Add.
+        .sheet(item: $editorPresentation) { presentation in
             NavigationStack {
-                SnippetEditor(snippet: editedSnippet) { draft, id in
+                SnippetEditor(snippet: presentation.snippet) { draft, id in
                     await model.save(draft, replacing: id)
                 }
             }
@@ -95,11 +96,6 @@ public struct SnippetsSection: View {
         }
     }
 
-    private var editedSnippet: SnippetSettingsItem? {
-        guard let editedSnippetID else { return nil }
-        return model.items.first { $0.id == editedSnippetID }
-    }
-
     private func snippetRow(_ item: SnippetSettingsItem, in section: SnippetSettingsSection) -> some View {
         SettingsCardRow(
             configurationReview: .json("actions.\(item.id)"),
@@ -109,8 +105,7 @@ public struct SnippetsSection: View {
         ) {
             HStack(spacing: 6) {
                 Button(String(localized: "settings.common.edit", defaultValue: "Edit")) {
-                    editedSnippetID = item.id
-                    showsEditor = true
+                    editorPresentation = .edit(item)
                 }
                 Button(role: .destructive) {
                     pendingRemovalID = item.id
@@ -138,5 +133,25 @@ public struct SnippetsSection: View {
             parts.append(preview.count > 60 ? String(preview.prefix(60)) + "…" : preview)
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// What the snippet editor sheet is showing: a blank Add form or one snippet.
+enum SnippetEditorPresentation: Identifiable {
+    case add
+    case edit(SnippetSettingsItem)
+
+    var id: String {
+        switch self {
+        case .add: return "add"
+        case .edit(let item): return "edit:\(item.id)"
+        }
+    }
+
+    var snippet: SnippetSettingsItem? {
+        switch self {
+        case .add: return nil
+        case .edit(let item): return item
+        }
     }
 }
